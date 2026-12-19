@@ -1,16 +1,25 @@
-# 在 Ubuntu 20.04 容器里编译 codeg-server。
+# 在 Ubuntu 20.04 容器里编译 codeg-server，并打包成与官方发布包相同布局的安装包。
 #
 # 官方发布件在 ubuntu-22.04 上构建（.github/workflows/release.yml），依赖
 # GLIBC_2.34 和 libssl.so.3，而 20.04 只有 glibc 2.31 和 libssl.so.1.1。
 # GitHub 已停用 ubuntu-20.04 构建机，所以这里在任意构建机上用 20.04 容器编译。
 #
+# 源码取自上游仓库指定版本的标签，网页文件取自同一版本的官方发布包，
+# 因此产物可以直接替换官方发布包使用。
+#
 # 用法：放进 fork 仓库的 .github/workflows/ 并推送，在 Actions 页面启用工作流；
+#       在 Actions 页面点 Run workflow，可指定版本标签（留空 = 最新发布版）。
 #       编译完成后在该次运行页面底部的 Artifacts 下载
-#       codeg-server-linux-x64-ubuntu2004.tar.gz。
+#       codeg-server-linux-x64-ubuntu2004.tar.gz，再用 install-local.sh 安装。
 name: codeg-server for Ubuntu 20.04
 
 on:
   workflow_dispatch:
+    inputs:
+      ref:
+        description: "要编译的版本标签（如 v0.56.0），留空取最新发布版"
+        required: false
+        default: ""
   push:
     branches: [main]
 
@@ -34,10 +43,29 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends \
-            build-essential ca-certificates curl git pkg-config binutils libssl-dev
+            build-essential ca-certificates curl git gzip tar pkg-config binutils libssl-dev
           rm -rf /var/lib/apt/lists/*
 
+      - name: Resolve version
+        env:
+          REQUESTED_REF: ${{ inputs.ref }}
+        run: |
+          REF="$REQUESTED_REF"
+          if [ -z "$REF" ]; then
+            REF="$(curl -fsSL https://api.github.com/repos/spacering-net/codeg/releases/latest \
+              | grep '"tag_name"' | head -1 | cut -d'"' -f4)"
+          fi
+          if [ -z "$REF" ]; then
+            echo "无法确定要编译的版本，请在运行时手动填写版本标签。"; exit 1
+          fi
+          echo "REF=$REF" >> "$GITHUB_ENV"
+          echo "编译版本: $REF"
+
       - uses: actions/checkout@v4
+        with:
+          # 直接取上游仓库的源码，fork 仓库只用来承载这个工作流。
+          repository: spacering-net/codeg
+          ref: ${{ env.REF }}
 
       - name: Install Rust stable
         run: |
@@ -50,6 +78,25 @@ jobs:
         run: |
           cargo build --release --locked --no-default-features --features server-bin --bin codeg-server
           cargo build --release --locked -p codeg-mcp -p codeg-cli
+
+      - name: Fetch the web assets of the same version
+        working-directory: src-tauri/target/release
+        run: |
+          curl -fSL --retry 3 -o /tmp/official.tar.gz \
+            "https://github.com/spacering-net/codeg/releases/download/${REF}/codeg-server-linux-x64.tar.gz"
+          mkdir -p /tmp/official
+          tar xzf /tmp/official.tar.gz -C /tmp/official
+          # 官方包外面包了一层目录 codeg-server-linux-x64/。
+          WEB_SRC="/tmp/official/codeg-server-linux-x64/web"
+          if [ ! -d "$WEB_SRC" ]; then
+            for d in /tmp/official/*/; do
+              [ -d "${d}web" ] && WEB_SRC="${d}web"
+            done
+          fi
+          if [ ! -f "$WEB_SRC/index.html" ]; then
+            echo "官方发布包里找不到 web/index.html"; exit 1
+          fi
+          cp -r "$WEB_SRC" ./web
 
       - name: Check that the binaries load on 20.04
         working-directory: src-tauri/target/release
@@ -66,11 +113,10 @@ jobs:
 
       - name: Package
         working-directory: src-tauri/target/release
-        run: tar czf "$GITHUB_WORKSPACE/codeg-server-linux-x64-ubuntu2004.tar.gz" codeg-server codeg-mcp codeg-cli
+        run: tar czf "$GITHUB_WORKSPACE/codeg-server-linux-x64-ubuntu2004.tar.gz" codeg-server codeg-mcp codeg-cli web
 
       - uses: actions/upload-artifact@v4
         with:
           name: codeg-server-linux-x64-ubuntu2004
           path: codeg-server-linux-x64-ubuntu2004.tar.gz
           retention-days: 14
-# 注：部分内容可能由AI生成
